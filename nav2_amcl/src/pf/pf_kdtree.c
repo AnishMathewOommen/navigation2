@@ -36,6 +36,12 @@
 #include "nav2_amcl/pf/pf_kdtree.hpp"
 
 
+// Number of heading bins covering a full turn
+static int pf_kdtree_angle_bin_count(pf_kdtree_t * self);
+
+// Compute the key of the bin holding a pose
+static void pf_kdtree_get_key(pf_kdtree_t * self, pf_vector_t pose, int key[]);
+
 // Compare keys to see if they are equal
 static int pf_kdtree_equal(pf_kdtree_t * self, int key_a[], int key_b[]);
 
@@ -110,14 +116,39 @@ void pf_kdtree_clear(pf_kdtree_t * self)
 
 
 ////////////////////////////////////////////////////////////////////////////////
+// Number of heading bins covering a full turn
+int pf_kdtree_angle_bin_count(pf_kdtree_t * self)
+{
+  return (int)ceil(2 * M_PI / self->size[2] - 1e-9);
+}
+
+
+////////////////////////////////////////////////////////////////////////////////
+// Compute the key of the bin holding a pose. Headings are not normalized by
+// the motion models, and random poses are drawn in [-pi, pi), so the heading
+// is wrapped to [0, 2pi) here: headings a full turn apart share a bin, and
+// bins on either side of +/-pi have adjacent keys modulo the bin count.
+void pf_kdtree_get_key(pf_kdtree_t * self, pf_vector_t pose, int key[])
+{
+  double angle = fmod(pose.v[2], 2 * M_PI);
+  if (angle < 0.0) {
+    angle += 2 * M_PI;
+  }
+
+  key[0] = floor(pose.v[0] / self->size[0]);
+  key[1] = floor(pose.v[1] / self->size[1]);
+  // The modulo catches an angle rounded up to 2pi
+  key[2] = (int)floor(angle / self->size[2]) % pf_kdtree_angle_bin_count(self);
+}
+
+
+////////////////////////////////////////////////////////////////////////////////
 // Insert a pose into the tree.
 void pf_kdtree_insert(pf_kdtree_t * self, pf_vector_t pose, double value)
 {
   int key[3];
 
-  key[0] = floor(pose.v[0] / self->size[0]);
-  key[1] = floor(pose.v[1] / self->size[1]);
-  key[2] = floor(pose.v[2] / self->size[2]);
+  pf_kdtree_get_key(self, pose, key);
 
   self->root = pf_kdtree_insert_node(self, NULL, self->root, key, value);
 
@@ -171,9 +202,7 @@ int pf_kdtree_get_cluster(pf_kdtree_t * self, pf_vector_t pose)
   int key[3];
   pf_kdtree_node_t * node;
 
-  key[0] = floor(pose.v[0] / self->size[0]);
-  key[1] = floor(pose.v[1] / self->size[1]);
-  key[2] = floor(pose.v[2] / self->size[2]);
+  pf_kdtree_get_key(self, pose, key);
 
   node = pf_kdtree_find_node(self, self->root, key);
   if (node == NULL) {
@@ -188,7 +217,6 @@ int pf_kdtree_get_cluster(pf_kdtree_t * self, pf_vector_t pose)
 int pf_kdtree_equal(pf_kdtree_t * self, int key_a[], int key_b[])
 {
   (void)self;
-  // double a, b;
 
   if (key_a[0] != key_b[0]) {
     return 0;
@@ -200,17 +228,6 @@ int pf_kdtree_equal(pf_kdtree_t * self, int key_a[], int key_b[])
   if (key_a[2] != key_b[2]) {
     return 0;
   }
-
-  /* TODO: make this work (pivot selection needs fixing, too)
-  // Normalize angles
-  a = key_a[2] * self->size[2];
-  a = atan2(sin(a), cos(a)) / self->size[2];
-  b = key_b[2] * self->size[2];
-  b = atan2(sin(b), cos(b)) / self->size[2];
-
- if ((int) a != (int) b)
-    return 0;
-  */
 
   return 1;
 }
@@ -402,11 +419,13 @@ void pf_kdtree_cluster_node(
   int i;
   int nkey[3];
   pf_kdtree_node_t * nnode;
+  const int angle_bins = pf_kdtree_angle_bin_count(self);
 
   for (i = 0; i < 3 * 3 * 3; i++) {
     nkey[0] = node->key[0] + (i / 9) - 1;
     nkey[1] = node->key[1] + ((i % 9) / 3) - 1;
-    nkey[2] = node->key[2] + ((i % 9) % 3) - 1;
+    // Wrap around, so that headings on either side of +/-pi are neighbors
+    nkey[2] = (node->key[2] + ((i % 9) % 3) - 1 + angle_bins) % angle_bins;
 
     nnode = pf_kdtree_find_node(self, self->root, nkey);
     if (nnode == NULL) {
